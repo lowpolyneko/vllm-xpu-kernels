@@ -13,17 +13,17 @@
 #include <c10/xpu/XPUStream.h>
 #include <fcntl.h>
 #include <level_zero/ze_api.h>
-#include <level_zero/ze_ddi.h>
-#include <sycl/sycl.hpp>
-#include <unistd.h>
+#if ZE_API_VERSION_CURRENT_M >= ZE_MAKE_VERSION(1, 15)
+  #include <sycl/sycl.hpp>
+  #include <unistd.h>
 
-#include <cstdint>
-#include <cstdio>
-#include <mutex>
-#include <string>
-#include <unordered_map>
+  #include <cstdint>
+  #include <cstdio>
+  #include <mutex>
+  #include <string>
+  #include <unordered_map>
 
-#include "xpu/ops.h"
+  #include "xpu/ops.h"
 
 namespace {
 
@@ -33,45 +33,14 @@ std::string ze_error_string(ze_result_t result) {
   return buf;
 }
 
-#define VMM_ZE_CALL(call)                       \
-  do {                                          \
-    ze_result_t result_ = (call);               \
-    TORCH_CHECK(                                \
-        result_ == ZE_RESULT_SUCCESS,           \
-        #call " failed with Level Zero error ", \
-        ze_error_string(result_));              \
-  } while (0)
-
-#if ZE_API_VERSION_CURRENT_M < ZE_MAKE_VERSION(1, 15)
-// Recreate only the API-1.15 additions used for exporting physical memory.
-// The runtime probe below decouples feature selection from header version.
-struct PhysicalMemProperties {
-  ze_structure_type_t stype;
-  void* pNext;
-  uint64_t id;
-  uint64_t size;
-};
-
-struct PhysicalMemDdiTable {
-  ze_pfnPhysicalMemCreate_t pfnCreate;
-  ze_pfnPhysicalMemDestroy_t pfnDestroy;
-  ze_result_t(ZE_APICALL* pfnGetProperties)(
-      ze_context_handle_t, ze_physical_mem_handle_t, PhysicalMemProperties*);
-};
-
-constexpr ze_structure_type_t kPhysicalMemPropertiesType =
-    static_cast<ze_structure_type_t>(0x00020040);
-#else
-using PhysicalMemProperties = ze_physical_mem_properties_t;
-using PhysicalMemDdiTable = ze_physical_mem_dditable_t;
-constexpr ze_structure_type_t kPhysicalMemPropertiesType =
-    ZE_STRUCTURE_TYPE_PHYSICAL_MEM_PROPERTIES;
-#endif
-
-using PhysicalMemProcAddrTableFn =
-    ze_result_t(ZE_APICALL*)(ze_api_version_t, PhysicalMemDdiTable*);
-constexpr ze_api_version_t kLevelZeroApiVersion115 =
-    static_cast<ze_api_version_t>(ZE_MAKE_VERSION(1, 15));
+  #define VMM_ZE_CALL(call)                       \
+    do {                                          \
+      ze_result_t result_ = (call);               \
+      TORCH_CHECK(                                \
+          result_ == ZE_RESULT_SUCCESS,           \
+          #call " failed with Level Zero error ", \
+          ze_error_string(result_));              \
+    } while (0)
 
 // The driver returns the same dma-buf fd on every export and never closes
 // it, so it is kept here and closed with the memory.
@@ -239,23 +208,10 @@ int64_t vmm_export_fd(int64_t handle) {
       export_fd.stype = ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_FD;
       export_fd.flags = ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF;
       export_fd.fd = -1;
-      // Resolve support at runtime independently of the header version. This
-      // also avoids a direct dependency on the new symbol at load time.
-      PhysicalMemDdiTable physical_mem = {};
-      const auto get_table = reinterpret_cast<PhysicalMemProcAddrTableFn>(
-          &zeGetPhysicalMemProcAddrTable);
-      const ze_result_t result =
-          get_table(kLevelZeroApiVersion115, &physical_mem);
-      TORCH_CHECK(
-          result == ZE_RESULT_SUCCESS &&
-              physical_mem.pfnGetProperties != nullptr,
-          "Exportable VMM requires Level Zero API 1.15 or newer with "
-          "zePhysicalMemGetProperties support.");
-      PhysicalMemProperties props = {};
-      props.stype = kPhysicalMemPropertiesType;
+      ze_physical_mem_properties_t props = {};
+      props.stype = ZE_STRUCTURE_TYPE_PHYSICAL_MEM_PROPERTIES;
       props.pNext = &export_fd;
-      VMM_ZE_CALL(
-          physical_mem.pfnGetProperties(mem.context, mem.handle, &props));
+      VMM_ZE_CALL(zePhysicalMemGetProperties(mem.context, mem.handle, &props));
       TORCH_CHECK(
           export_fd.fd >= 0, "Level Zero returned no dma-buf descriptor.");
       mem.export_fd = export_fd.fd;
@@ -351,3 +307,4 @@ torch::Tensor vmm_owning_tensor(
       .deleter(std::move(deleter))
       .make_tensor();
 }
+#endif  // ZE_API_VERSION_CURRENT_M >= ZE_MAKE_VERSION(1, 15)
