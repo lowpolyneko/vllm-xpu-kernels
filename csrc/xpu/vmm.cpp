@@ -13,18 +13,21 @@
 #include <c10/xpu/XPUStream.h>
 #include <fcntl.h>
 #include <level_zero/ze_api.h>
-#if ZE_API_VERSION_CURRENT_M >= ZE_MAKE_VERSION(1, 15)
-  #include <sycl/sycl.hpp>
-  #include <unistd.h>
+#include <sycl/sycl.hpp>
+#include <unistd.h>
 
-  #include <cstdint>
-  #include <cstdio>
-  #include <mutex>
-  #include <string>
-  #include <unordered_map>
+#include <cstdint>
+#include <cstdio>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <unordered_map>
 
-  #include "xpu/ops.h"
+#include "xpu/ops.h"
 
+#if ZE_API_VERSION_CURRENT_M < ZE_MAKE_VERSION(1, 15)
+namespace syclex = sycl::ext::oneapi::experimental;
+#endif
 namespace {
 
 std::string ze_error_string(ze_result_t result) {
@@ -33,15 +36,27 @@ std::string ze_error_string(ze_result_t result) {
   return buf;
 }
 
-  #define VMM_ZE_CALL(call)                       \
-    do {                                          \
-      ze_result_t result_ = (call);               \
-      TORCH_CHECK(                                \
-          result_ == ZE_RESULT_SUCCESS,           \
-          #call " failed with Level Zero error ", \
-          ze_error_string(result_));              \
-    } while (0)
+#define VMM_ZE_CALL(call)                       \
+  do {                                          \
+    ze_result_t result_ = (call);               \
+    TORCH_CHECK(                                \
+        result_ == ZE_RESULT_SUCCESS,           \
+        #call " failed with Level Zero error ", \
+        ze_error_string(result_));              \
+  } while (0)
 
+#if ZE_API_VERSION_CURRENT_M < ZE_MAKE_VERSION(1, 15)
+  #define VMM_SYCL_CALL(call)                          \
+    try {                                              \
+      call;                                            \
+    } catch (const sycl::exception& e) {               \
+      TORCH_CHECK(false, #call " failed: ", e.what()); \
+    }
+#endif
+
+#if ZE_API_VERSION_CURRENT_M < ZE_MAKE_VERSION(1, 15)
+using PhysicalMem = syclex::physical_mem;
+#else
 // The driver returns the same dma-buf fd on every export and never closes
 // it, so it is kept here and closed with the memory.
 struct PhysicalMem {
@@ -86,6 +101,7 @@ struct PhysicalMem {
     }
   }
 };
+#endif
 
 // Physical memory objects keyed by the handle returned to Python; dropping the
 // last reference releases the memory.
@@ -93,6 +109,9 @@ std::mutex g_handles_mutex;
 std::unordered_map<int64_t, PhysicalMem> g_handles;
 int64_t g_next_handle = 1;
 
+#if ZE_API_VERSION_CURRENT_M < ZE_MAKE_VERSION(1, 15)
+const sycl::context& vmm_context() { return c10::xpu::get_device_context(); }
+#endif
 ze_context_handle_t ze_context() {
   return sycl::get_native<sycl::backend::ext_oneapi_level_zero>(
       c10::xpu::get_device_context());
@@ -136,6 +155,22 @@ void with_handle(int64_t handle, Fn&& fn) {
   fn(it->second);
 }
 
+#if ZE_API_VERSION_CURRENT_M < ZE_MAKE_VERSION(1, 15)
+PhysicalMem physical_mem_create(
+    int64_t size,
+    int64_t device_index,
+    const void* ext_desc,
+    bool exportable = false) {
+  TORCH_CHECK(size > 0, "VMM physical memory size must be positive.");
+  TORCH_CHECK(
+      ext_desc == nullptr && !exportable,
+      "Exportable VMM requires Level Zero API 1.15 or newer.");
+  auto& device = vmm_device(device_index);
+  std::optional<PhysicalMem> mem;
+  VMM_SYCL_CALL(mem.emplace(device, vmm_context(), static_cast<size_t>(size)));
+  return std::move(*mem);
+}
+#else
 PhysicalMem physical_mem_create(
     int64_t size,
     int64_t device_index,
@@ -153,11 +188,24 @@ PhysicalMem physical_mem_create(
       zePhysicalMemCreate(context, ze_device(device_index), &desc, &handle));
   return PhysicalMem(handle, context, exportable);
 }
+#endif
 
 }  // namespace
 
 // Exportable physical memory must be a multiple of the page size L0 picks for
 // its size (2 MiB for large allocations), so report the largest page size.
+#if ZE_API_VERSION_CURRENT_M < ZE_MAKE_VERSION(1, 15)
+int64_t vmm_granularity(int64_t device_index, bool exportable) {
+  TORCH_CHECK(
+      !exportable, "Exportable VMM requires Level Zero API 1.15 or newer.");
+  auto& device = vmm_device(device_index);
+  size_t granularity = 0;
+  VMM_SYCL_CALL(
+      granularity = syclex::get_mem_granularity(
+          device, vmm_context(), syclex::granularity_mode::minimum));
+  return static_cast<int64_t>(granularity);
+}
+#else
 int64_t vmm_granularity(int64_t device_index, bool exportable) {
   auto& device = vmm_device(device_index);
   const size_t query_size =
@@ -167,7 +215,18 @@ int64_t vmm_granularity(int64_t device_index, bool exportable) {
       ze_context(), ze_device(device_index), query_size, &granularity));
   return static_cast<int64_t>(granularity);
 }
+#endif
 
+#if ZE_API_VERSION_CURRENT_M < ZE_MAKE_VERSION(1, 15)
+int64_t vmm_reserve(int64_t size) {
+  TORCH_CHECK(size > 0, "VMM reservation size must be positive.");
+  uintptr_t ptr = 0;
+  VMM_SYCL_CALL(
+      ptr = syclex::reserve_virtual_mem(
+          static_cast<size_t>(size), vmm_context()));
+  return static_cast<int64_t>(ptr);
+}
+#else
 int64_t vmm_reserve(int64_t size) {
   TORCH_CHECK(size > 0, "VMM reservation size must be positive.");
   void* ptr = nullptr;
@@ -175,14 +234,24 @@ int64_t vmm_reserve(int64_t size) {
       ze_context(), nullptr, static_cast<size_t>(size), &ptr));
   return reinterpret_cast<int64_t>(ptr);
 }
+#endif
 
+#if ZE_API_VERSION_CURRENT_M < ZE_MAKE_VERSION(1, 15)
+void vmm_free_reserved(int64_t ptr, int64_t size) {
+  VMM_SYCL_CALL(
+      syclex::free_virtual_mem(
+          static_cast<uintptr_t>(ptr),
+          static_cast<size_t>(size),
+          vmm_context()));
+}
+#else
 void vmm_free_reserved(int64_t ptr, int64_t size) {
   VMM_ZE_CALL(zeVirtualMemFree(
       ze_context(),
       reinterpret_cast<const void*>(ptr),
       static_cast<size_t>(size)));
 }
-
+#endif
 int64_t vmm_create(int64_t size, int64_t device_index, bool exportable) {
   if (!exportable) {
     return store_handle(physical_mem_create(size, device_index, nullptr));
@@ -195,6 +264,13 @@ int64_t vmm_create(int64_t size, int64_t device_index, bool exportable) {
 }
 
 // Returns a CLOEXEC dup owned by the caller.
+#if ZE_API_VERSION_CURRENT_M < ZE_MAKE_VERSION(1, 15)
+int64_t vmm_export_fd(int64_t handle) {
+  (void)handle;
+  TORCH_CHECK(false, "Exportable VMM requires Level Zero API 1.15 or newer.");
+  return -1;
+}
+#else
 int64_t vmm_export_fd(int64_t handle) {
   int fd = -1;
   with_handle(handle, [&](PhysicalMem& mem) {
@@ -222,8 +298,18 @@ int64_t vmm_export_fd(int64_t handle) {
   });
   return fd;
 }
+#endif
 
 // Does not take ownership of fd.
+#if ZE_API_VERSION_CURRENT_M < ZE_MAKE_VERSION(1, 15)
+int64_t vmm_import_fd(int64_t fd, int64_t size, int64_t device_index) {
+  (void)fd;
+  (void)size;
+  (void)device_index;
+  TORCH_CHECK(false, "Exportable VMM requires Level Zero API 1.15 or newer.");
+  return -1;
+}
+#else
 int64_t vmm_import_fd(int64_t fd, int64_t size, int64_t device_index) {
   TORCH_CHECK(fd >= 0, "Invalid file descriptor ", fd, ".");
   ze_external_memory_import_fd_t import_desc = {};
@@ -232,7 +318,18 @@ int64_t vmm_import_fd(int64_t fd, int64_t size, int64_t device_index) {
   import_desc.fd = static_cast<int>(fd);
   return store_handle(physical_mem_create(size, device_index, &import_desc));
 }
+#endif
 
+#if ZE_API_VERSION_CURRENT_M < ZE_MAKE_VERSION(1, 15)
+void vmm_map(int64_t ptr, int64_t size, int64_t handle) {
+  with_handle(handle, [&](PhysicalMem& mem) {
+    VMM_SYCL_CALL(mem.map(
+        static_cast<uintptr_t>(ptr),
+        static_cast<size_t>(size),
+        syclex::address_access_mode::read_write));
+  });
+}
+#else
 void vmm_map(int64_t ptr, int64_t size, int64_t handle) {
   with_handle(handle, [&](PhysicalMem& mem) {
     VMM_ZE_CALL(zeVirtualMemMap(
@@ -244,7 +341,20 @@ void vmm_map(int64_t ptr, int64_t size, int64_t handle) {
         ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE));
   });
 }
+#endif
 
+#if ZE_API_VERSION_CURRENT_M < ZE_MAKE_VERSION(1, 15)
+void vmm_set_access(int64_t ptr, int64_t size, int64_t device_index) {
+  // Access applies to the whole context, which spans every device.
+  vmm_device(device_index);
+  VMM_SYCL_CALL(
+      syclex::set_access_mode(
+          reinterpret_cast<const void*>(ptr),
+          static_cast<size_t>(size),
+          syclex::address_access_mode::read_write,
+          vmm_context()));
+}
+#else
 void vmm_set_access(int64_t ptr, int64_t size, int64_t device_index) {
   // Access applies to the whole context, which spans every device.
   vmm_device(device_index);
@@ -254,14 +364,23 @@ void vmm_set_access(int64_t ptr, int64_t size, int64_t device_index) {
       static_cast<size_t>(size),
       ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE));
 }
-
+#endif
+#if ZE_API_VERSION_CURRENT_M < ZE_MAKE_VERSION(1, 15)
+void vmm_unmap(int64_t ptr, int64_t size) {
+  VMM_SYCL_CALL(
+      syclex::unmap(
+          reinterpret_cast<const void*>(ptr),
+          static_cast<size_t>(size),
+          vmm_context()));
+}
+#else
 void vmm_unmap(int64_t ptr, int64_t size) {
   VMM_ZE_CALL(zeVirtualMemUnmap(
       ze_context(),
       reinterpret_cast<const void*>(ptr),
       static_cast<size_t>(size)));
 }
-
+#endif
 void vmm_release(int64_t handle) { take_handle(handle); }
 
 // Wraps mapped memory as a uint8 tensor without taking ownership. The device is
@@ -307,4 +426,3 @@ torch::Tensor vmm_owning_tensor(
       .deleter(std::move(deleter))
       .make_tensor();
 }
-#endif  // ZE_API_VERSION_CURRENT_M >= ZE_MAKE_VERSION(1, 15)

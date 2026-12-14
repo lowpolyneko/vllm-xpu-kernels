@@ -788,8 +788,7 @@ if(XPU_SPECIFIC_KERNELS_ENABLED)
       "csrc/xpu/qwen4_exp/qwen4_exp_ops.cpp"
       "csrc/xpu/rand/exponential.cpp"
       "csrc/xpu/utils.cpp"
-      "csrc/xpu/vmm.cpp"
-      "csrc/xpu/vmm_sycl.cpp")
+      "csrc/xpu/vmm.cpp")
   if(MOE_KERNELS_ENABLED)
     list(APPEND VLLM_EXT_XPU_SRC
          "csrc/xpu/grouped_gemm/grouped_gemm_interface.cpp"
