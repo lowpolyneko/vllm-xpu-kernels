@@ -13,6 +13,7 @@
 #include <c10/xpu/XPUStream.h>
 #include <fcntl.h>
 #include <level_zero/ze_api.h>
+#include <level_zero/ze_ddi.h>
 #include <sycl/sycl.hpp>
 #include <unistd.h>
 
@@ -207,10 +208,28 @@ int64_t vmm_export_fd(int64_t handle) {
       export_fd.stype = ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_FD;
       export_fd.flags = ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF;
       export_fd.fd = -1;
+#if ZE_API_VERSION_CURRENT_M < ZE_MAKE_VERSION(1, 15)
+      TORCH_CHECK(
+          false,
+          "Exportable VMM requires Level Zero API 1.15 or newer; "
+          "the build used older Level Zero headers.");
+#else
+      // Resolve through the DDI table so new headers can still build and load
+      // against an older loader without a direct reference to the new symbol.
+      ze_physical_mem_dditable_t physical_mem = {};
+      ze_result_t result = zeGetPhysicalMemProcAddrTable(
+          ZE_API_VERSION_1_15, &physical_mem);
+      TORCH_CHECK(
+          result == ZE_RESULT_SUCCESS &&
+              physical_mem.pfnGetProperties != nullptr,
+          "Exportable VMM requires Level Zero API 1.15 or newer with "
+          "zePhysicalMemGetProperties support.");
       ze_physical_mem_properties_t props = {};
       props.stype = ZE_STRUCTURE_TYPE_PHYSICAL_MEM_PROPERTIES;
       props.pNext = &export_fd;
-      VMM_ZE_CALL(zePhysicalMemGetProperties(mem.context, mem.handle, &props));
+      VMM_ZE_CALL(
+          physical_mem.pfnGetProperties(mem.context, mem.handle, &props));
+#endif
       TORCH_CHECK(
           export_fd.fd >= 0, "Level Zero returned no dma-buf descriptor.");
       mem.export_fd = export_fd.fd;
